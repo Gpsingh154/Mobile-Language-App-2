@@ -62,6 +62,21 @@ public final class PipelineViewModel: ObservableObject {
     private var teacherChallengeIndex: Int = 0
     private var teacherActivePairKey: String = ""
 
+    // MARK: - Camera Vision Assistant State
+    public let cameraController = CameraSessionController()
+    @Published public var isCameraModeActive: Bool = false
+    @Published public private(set) var capturedCameraImage: UIImage?
+    @Published public private(set) var cameraIsBusy: Bool = false
+    @Published public private(set) var cameraIsListening: Bool = false
+    @Published public private(set) var cameraIsSpeaking: Bool = false
+    @Published public private(set) var cameraLiveTranscript: String = ""
+    @Published public private(set) var cameraQuestionText: String = ""
+    @Published public private(set) var cameraAnswer: CameraAnswerResult?
+    @Published public var cameraErrorMessage: String?
+
+    private var cameraQuestionTask: Task<Void, Never>?
+    private var cameraSpeechTask: Task<Void, Never>?
+
     public let assetStore: ModelAssetStore
     private var manager: VoicePipelineManager?
     private var cancellables = Set<AnyCancellable>()
@@ -455,6 +470,198 @@ public final class PipelineViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Camera Vision Assistant Actions
+
+    public func setCameraModeActive(_ active: Bool) {
+        Haptics.tap()
+        if active {
+            if isActiveSessionPipeline {
+                Task { await manager?.stopPipeline() }
+            }
+            isCameraModeActive = true
+            cameraErrorMessage = nil
+            if capturedCameraImage == nil {
+                cameraController.startCamera()
+            }
+        } else {
+            exitCameraMode()
+        }
+    }
+
+    private var isActiveSessionPipeline: Bool {
+        switch pipelineState {
+        case .listening, .transcribing, .thinking, .speaking, .warmingModels:
+            return true
+        case .uninitialized, .pausedForMemoryPressure, .error:
+            return false
+        }
+    }
+
+    public func exitCameraMode() {
+        cameraQuestionTask?.cancel()
+        cameraQuestionTask = nil
+        cameraSpeechTask?.cancel()
+        cameraSpeechTask = nil
+        cameraIsListening = false
+        cameraIsSpeaking = false
+        cameraIsBusy = false
+        cameraLiveTranscript = ""
+        cameraController.stopCamera()
+        isCameraModeActive = false
+        Task {
+            await manager?.cancelTeacherPlayback()
+            await manager?.stopTeacherCapture()
+            await manager?.updateLanguageSettings(
+                input: assetStore.inputLanguage,
+                output: assetStore.outputLanguage,
+                mode: assetStore.interactionMode
+            )
+        }
+    }
+
+    public func captureCameraPhoto() {
+        Haptics.impact()
+        cameraErrorMessage = nil
+        cameraAnswer = nil
+        cameraQuestionText = ""
+        Task {
+            do {
+                let image = try await cameraController.capturePhoto()
+                self.capturedCameraImage = image
+            } catch is CancellationError {
+                // Ignore cancelled shutter
+            } catch {
+                self.cameraErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func retakeCameraPhoto() {
+        Haptics.tap()
+        stopCameraAudio()
+        cameraQuestionTask?.cancel()
+        cameraQuestionTask = nil
+        cameraIsListening = false
+        cameraLiveTranscript = ""
+        capturedCameraImage = nil
+        cameraAnswer = nil
+        cameraQuestionText = ""
+        cameraErrorMessage = nil
+        cameraController.startCamera()
+    }
+
+    public func toggleCameraQuestionMic() {
+        Haptics.tap()
+        guard let manager, let photo = capturedCameraImage else { return }
+
+        if cameraIsListening {
+            Task {
+                await manager.finishTeacherCapture()
+            }
+            return
+        }
+
+        stopCameraAudio()
+        let firstLang = (assetStore.inputLanguage == .auto) ? PipelineLanguage.punjabi : assetStore.inputLanguage
+        cameraIsListening = true
+        cameraLiveTranscript = ""
+        cameraErrorMessage = nil
+
+        cameraQuestionTask = Task {
+            await manager.cancelTeacherPlayback()
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+
+            do {
+                let transcript = try await manager.captureSingleTeacherUtterance(inputLanguage: firstLang)
+                self.cameraIsListening = false
+                self.cameraLiveTranscript = ""
+                let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { return }
+                self.runCameraVisionQuery(image: photo, question: clean)
+            } catch is CancellationError {
+                self.cameraIsListening = false
+                self.cameraLiveTranscript = ""
+            } catch {
+                self.cameraIsListening = false
+                self.cameraLiveTranscript = ""
+                self.cameraErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func submitCameraQuestionText(_ rawText: String) {
+        let clean = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let photo = capturedCameraImage else { return }
+        Haptics.tap()
+        runCameraVisionQuery(image: photo, question: clean)
+    }
+
+    public func askCameraDefaultQuestion() {
+        guard let photo = capturedCameraImage else { return }
+        Haptics.tap()
+        let firstLang = (assetStore.inputLanguage == .auto) ? PipelineLanguage.punjabi : assetStore.inputLanguage
+        let defaultQ = Self.defaultCameraQuestion(for: firstLang)
+        runCameraVisionQuery(image: photo, question: defaultQ)
+    }
+
+    public func replayCameraAnswerAudio() {
+        Haptics.tap()
+        guard let result = cameraAnswer, let manager else { return }
+        stopCameraAudio()
+        cameraIsSpeaking = true
+        let speed = Float(assetStore.ttsSpeed)
+        cameraSpeechTask = Task {
+            await manager.speakCameraAnswer(result, speedOverride: speed)
+            if !Task.isCancelled {
+                self.cameraIsSpeaking = false
+            }
+        }
+    }
+
+    public func stopCameraAudio() {
+        cameraSpeechTask?.cancel()
+        cameraSpeechTask = nil
+        cameraIsSpeaking = false
+        Task {
+            await manager?.cancelTeacherPlayback()
+        }
+    }
+
+    private func runCameraVisionQuery(image: UIImage, question: String) {
+        guard let manager else { return }
+        stopCameraAudio()
+        cameraIsBusy = true
+        cameraErrorMessage = nil
+        cameraQuestionText = question
+        let firstLang = (assetStore.inputLanguage == .auto) ? PipelineLanguage.punjabi : assetStore.inputLanguage
+
+        Task {
+            let result = await manager.analyzeCameraImage(
+                image: image,
+                question: question,
+                firstLanguage: firstLang
+            )
+            self.cameraAnswer = result
+            self.cameraIsBusy = false
+            self.replayCameraAnswerAudio()
+        }
+    }
+
+    private static func defaultCameraQuestion(for lang: PipelineLanguage) -> String {
+        switch lang {
+        case .auto, .punjabi: return "ਕੈਮਰੇ ਦੇ ਸਾਹਮਣੇ ਕੀ ਹੈ? ਮੈਨੂੰ ਇਸ ਬਾਰੇ ਦੱਸੋ।"
+        case .hindi: return "कैमरे के सामने क्या है? मुझे इसके बारे में बताइए।"
+        case .english: return "What is in front of the camera? Tell me about it."
+        case .bengali: return "ক্যামেরার সামনে কী আছে? আমাকে এর সম্পর্কে বলুন।"
+        case .tamil: return "கேமராவின் முன் என்ன உள்ளது? அதைப் பற்றி சொல்லுங்கள்."
+        case .telugu: return "కెమెరా ముందు ఏమి ఉంది? దాని గురించి చెప్పండి."
+        case .marathi: return "कॅमेऱ्यासमोर काय आहे? मला याबद्दल सांगा."
+        case .gujarati: return "કેમેરાની સામે શું છે? મને તેના વિશે કહો."
+        case .kannada: return "ಕ್ಯಾಮೆರಾದ ಮುಂದೆ ಏನಿದೆ? ಅದರ ಬಗ್ಗೆ ಹೇಳಿ."
+        }
+    }
+
     private static func samplePhrase(for lang: PipelineLanguage) -> String {
         switch lang {
         case .auto, .punjabi: return "ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ, ਅੱਜ ਮੌਸਮ ਕਿਵੇਂ ਹੈ?"
@@ -519,7 +726,14 @@ public final class PipelineViewModel: ObservableObject {
 
         manager.$teacherLiveTranscript
             .receive(on: DispatchQueue.main)
-            .assign(to: &$teacherLiveTranscript)
+            .sink { [weak self] partial in
+                guard let self else { return }
+                self.teacherLiveTranscript = partial
+                if self.cameraIsListening {
+                    self.cameraLiveTranscript = partial
+                }
+            }
+            .store(in: &cancellables)
 
         manager.events
             .receive(on: DispatchQueue.main)

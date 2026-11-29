@@ -252,6 +252,41 @@ public enum GemmaSystemPrompt {
         </system_instructions>
         """
     }
+
+    public static func buildCameraPrompt(firstLanguage: PipelineLanguage) -> String {
+        let known = (firstLanguage == .auto) ? PipelineLanguage.punjabi : firstLanguage
+
+        if known == .english {
+            return """
+            <system_instructions>
+                <role>You are a helpful, accurate visual AI assistant inside an offline iPhone app.</role>
+                <task>Look carefully at the captured camera photo and directly answer the user's question in 1-3 short, clear sentences in pure English ONLY.</task>
+                <output_format_rules>
+                    Output ONLY plain English sentences. Zero markdown, zero bullet points, zero labels.
+                </output_format_rules>
+            </system_instructions>
+            """
+        }
+
+        return """
+        <system_instructions>
+            <role>You are a helpful, accurate visual AI assistant inside an offline iPhone app.</role>
+            <task>Look carefully at the captured camera photo and directly answer the user's question in 1-3 short, clear sentences strictly in pure natural \(known.displayName) (\(known.nativeScriptLabel)). Do NOT answer in English or any other language.</task>
+            <output_format_rules>
+                Output EXACTLY two lines and NOTHING else:
+                NATIVE: <the complete answer strictly in pure \(known.displayName) (\(known.nativeScriptLabel)) script ONLY>
+                SPEAK: <the EXACT same \(known.displayName) answer written phonetically in simple English Latin letters for Text-to-Speech>
+            </output_format_rules>
+        </system_instructions>
+        """
+    }
+}
+
+public struct CameraAnswerResult: Equatable, Sendable {
+    public let writtenAnswerInFirstLanguage: String
+    public let speakableAnswer: String
+    public let language: PipelineLanguage
+    public let usedNativeGemmaVision: Bool
 }
 
 // MARK: - Teacher Mode Models & Phonetic Scorer
@@ -1765,9 +1800,12 @@ public actor SherpaIndicConformerASR: ASREngineProtocol {
 
 public protocol LLMBrainProtocol: Actor {
     var isLoaded: Bool { get }
+    var isVisionEnabled: Bool { get }
     func loadEngine() async throws
+    func ensureVisionEngineLoaded() async -> Bool
     func updateSystemPrompt(_ newPrompt: String) async throws
     func streamResponse(for userTranscript: String) -> AsyncThrowingStream<String, Error>
+    func streamVisionResponse(imagePNG: Data, userPrompt: String) -> AsyncThrowingStream<String, Error>
     func resetConversation() async throws
     func unloadEngine() async
 }
@@ -1777,6 +1815,7 @@ public actor LiteRTLMGemmaBrain: LLMBrainProtocol {
     private var config: VoicePipelineConfiguration.LLMConfig
 
     public private(set) var isLoaded: Bool = false
+    public private(set) var isVisionEnabled: Bool = false
     private var turnCount: Int = 0
 
     #if canImport(LiteRTLM)
@@ -1805,12 +1844,60 @@ public actor LiteRTLMGemmaBrain: LLMBrainProtocol {
         let newEngine = Engine(engineConfig: engineConfig)
         try await newEngine.initialize()
         self.engine = newEngine
+        self.isVisionEnabled = false
         try await createFreshConversation()
         #else
         logger.info("Initialized structural mock LiteRTLMGemmaBrain (link LiteRTLM SPM package for Metal GPU Gemma 4).")
         #endif
 
         isLoaded = true
+    }
+
+    public func ensureVisionEngineLoaded() async -> Bool {
+        if isLoaded && isVisionEnabled {
+            return true
+        }
+
+        #if canImport(LiteRTLM)
+        guard FileManager.default.fileExists(atPath: config.modelPath) else {
+            return false
+        }
+
+        await unloadEngine()
+
+        for visionOpt in [Backend.gpu, Backend.cpu()] {
+            do {
+                let engineConfig = try EngineConfig(
+                    modelPath: config.modelPath,
+                    backend: .gpu,
+                    visionBackend: visionOpt,
+                    maxNumTokens: config.maxContextTokens,
+                    cacheDir: config.cacheDirectory
+                )
+                let newEngine = Engine(engineConfig: engineConfig)
+                try await newEngine.initialize()
+                self.engine = newEngine
+                self.isLoaded = true
+                self.isVisionEnabled = true
+                try await createFreshConversation()
+                logger.info("Initialized LiteRT-LM Gemma 4 with visionBackend=\(visionOpt.rawValue).")
+                return true
+            } catch {
+                logger.warning("Vision backend \(visionOpt.rawValue) unavailable for this .litertlm: \(error.localizedDescription)")
+                self.conversation = nil
+                self.engine = nil
+                self.isLoaded = false
+                self.isVisionEnabled = false
+            }
+        }
+
+        try? await loadEngine()
+        return false
+        #else
+        isVisionEnabled = true
+        isLoaded = true
+        return true
+        #endif
     }
 
     public func updateSystemPrompt(_ newPrompt: String) async throws {
@@ -1840,6 +1927,14 @@ public actor LiteRTLMGemmaBrain: LLMBrainProtocol {
     }
 
     public func streamResponse(for userTranscript: String) -> AsyncThrowingStream<String, Error> {
+        streamMessageInternal(imagePNG: nil, userPrompt: userTranscript)
+    }
+
+    public func streamVisionResponse(imagePNG: Data, userPrompt: String) -> AsyncThrowingStream<String, Error> {
+        streamMessageInternal(imagePNG: imagePNG, userPrompt: userPrompt)
+    }
+
+    private func streamMessageInternal(imagePNG: Data?, userPrompt: String) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             Task {
                 do {
@@ -1858,7 +1953,12 @@ public actor LiteRTLMGemmaBrain: LLMBrainProtocol {
                     guard let conversation = self.conversation else {
                         throw VoicePipelineError.engineNotInitialized("LiteRTLM Conversation")
                     }
-                    let userMessage = Message(userTranscript)
+                    let userMessage: Message
+                    if let imagePNG, self.isVisionEnabled {
+                        userMessage = Message(contents: [.imageData(imagePNG), .text(userPrompt)])
+                    } else {
+                        userMessage = Message(userPrompt)
+                    }
                     for try await chunk in conversation.sendMessageStream(userMessage) {
                         try Task.checkCancellation()
                         let tokenText = chunk.toString
@@ -1894,6 +1994,7 @@ public actor LiteRTLMGemmaBrain: LLMBrainProtocol {
         #endif
         turnCount = 0
         isLoaded = false
+        isVisionEnabled = false
         logger.info("Unloaded LiteRT-LM Gemma 4 Metal engine.")
     }
 
@@ -3336,6 +3437,257 @@ public final class VoicePipelineManager: ObservableObject {
         audioIO.stop()
         teacherLiveTranscript = ""
         transition(to: .uninitialized)
+    }
+
+    // MARK: - Camera Vision Multimodal Assistant
+
+    public func analyzeCameraImage(
+        image: UIImage,
+        question: String,
+        firstLanguage: PipelineLanguage
+    ) async -> CameraAnswerResult {
+        let known = (firstLanguage == .auto) ? PipelineLanguage.punjabi : firstLanguage
+        let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveQuestion = cleanQuestion.isEmpty
+            ? "What is in front of the camera? Identify the main object or text clearly."
+            : cleanQuestion
+
+        if state == .listening || state == .speaking || state == .thinking {
+            await stopPipeline()
+        }
+        appleTTSBridge.cancel()
+        transition(to: .thinking)
+
+        let visualSummary = await OfflineVisualAnalyzer.analyze(image: image)
+        let pngData = OfflineVisualAnalyzer.prepareVisionPNGData(from: image)
+
+        var rawOutput = ""
+        var usedVisionTower = false
+        let llmAlreadyLoaded = await llmBrain.isLoaded
+
+        if llmAlreadyLoaded || MemoryBudgetManager.availableMemoryMB() >= 950 {
+            do {
+                if config.residencyPolicy != .alwaysResident {
+                    await asrEngine.unloadModel()
+                    await ttsEngine.unloadSession()
+                }
+
+                let visionReady: Bool
+                if pngData != nil {
+                    visionReady = await llmBrain.ensureVisionEngineLoaded()
+                } else {
+                    visionReady = false
+                }
+                usedVisionTower = visionReady
+
+                let cameraPrompt = GemmaSystemPrompt.buildCameraPrompt(firstLanguage: known)
+                try await llmBrain.updateSystemPrompt(cameraPrompt)
+
+                var contextHints: [String] = []
+                if !visualSummary.recognizedText.isEmpty {
+                    contextHints.append("Visible text detected in photo: \"\(visualSummary.recognizedText)\".")
+                }
+                if !visionReady && !visualSummary.labels.isEmpty {
+                    contextHints.append("Visual objects detected on-device: \(visualSummary.labels.joined(separator: ", ")).")
+                }
+                let hintBlock = contextHints.isEmpty ? "" : "\n(" + contextHints.joined(separator: " ") + ")"
+
+                let promptText: String
+                if visionReady {
+                    promptText = "User question (answer in pure \(known.displayName) ONLY): \"\(effectiveQuestion)\"\(hintBlock)"
+                } else {
+                    promptText = "Based on what the camera sees\(hintBlock), answer this question in pure \(known.displayName) ONLY: \"\(effectiveQuestion)\""
+                }
+
+                let stream: AsyncThrowingStream<String, Error>
+                if visionReady, let pngData {
+                    stream = await llmBrain.streamVisionResponse(imagePNG: pngData, userPrompt: promptText)
+                } else {
+                    stream = await llmBrain.streamResponse(for: promptText)
+                }
+
+                for try await token in stream {
+                    rawOutput.append(token)
+                }
+
+                if Self.parseCameraAnswer(
+                    raw: rawOutput,
+                    firstLanguage: known,
+                    visualSummary: visualSummary,
+                    usedVisionTower: usedVisionTower
+                ) == nil {
+                    // Retry once with reset conversation if Gemma drifted out of the first language's script.
+                    try await llmBrain.resetConversation()
+                    let retryPrompt = "CRITICAL: Write NATIVE strictly in \(known.displayName) (\(known.nativeScriptLabel) script) ONLY. Question: \"\(effectiveQuestion)\"\(hintBlock)"
+                    var retryRaw = ""
+                    let retryStream: AsyncThrowingStream<String, Error>
+                    if visionReady, let pngData {
+                        retryStream = await llmBrain.streamVisionResponse(imagePNG: pngData, userPrompt: retryPrompt)
+                    } else {
+                        retryStream = await llmBrain.streamResponse(for: retryPrompt)
+                    }
+                    for try await token in retryStream {
+                        retryRaw.append(token)
+                    }
+                    if !retryRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        rawOutput = retryRaw
+                    }
+                }
+            } catch {
+                logger.warning("Camera Gemma inference error: \(error.localizedDescription)")
+            }
+        }
+
+        transition(to: .uninitialized)
+
+        if let parsed = Self.parseCameraAnswer(
+            raw: rawOutput,
+            firstLanguage: known,
+            visualSummary: visualSummary,
+            usedVisionTower: usedVisionTower
+        ) {
+            return parsed
+        }
+
+        return Self.fallbackCameraAnswer(firstLanguage: known, visualSummary: visualSummary)
+    }
+
+    public func speakCameraAnswer(_ result: CameraAnswerResult, speedOverride: Float? = nil) async {
+        let seg = TeacherSpeechSegment(
+            nativeText: result.writtenAnswerInFirstLanguage,
+            phoneticFallback: result.speakableAnswer,
+            language: result.language
+        )
+        await speakTeacherSegments([seg], speedOverride: speedOverride)
+    }
+
+    private static func parseCameraAnswer(
+        raw: String,
+        firstLanguage known: PipelineLanguage,
+        visualSummary: OfflineVisualSummary,
+        usedVisionTower: Bool
+    ) -> CameraAnswerResult? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var nativeLine = ""
+        var speakLine = ""
+        for line in trimmed.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            let upper = t.uppercased()
+            if upper.hasPrefix("NATIVE:") {
+                nativeLine = String(t.dropFirst("NATIVE:".count)).trimmingCharacters(in: .whitespaces)
+            } else if upper.hasPrefix("SPEAK:") {
+                speakLine = String(t.dropFirst("SPEAK:".count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        if known == .english {
+            var written = !nativeLine.isEmpty ? nativeLine : (!speakLine.isEmpty ? speakLine : trimmed)
+            written = written.replacingOccurrences(of: "**", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !written.isEmpty, matchesTargetScript(written, language: .english) else { return nil }
+            return CameraAnswerResult(
+                writtenAnswerInFirstLanguage: written,
+                speakableAnswer: written,
+                language: .english,
+                usedNativeGemmaVision: usedVisionTower
+            )
+        }
+
+        var candidate = !nativeLine.isEmpty ? nativeLine : trimmed
+        // Strip any SPEAK line if model emitted prose instead of labeled lines.
+        if nativeLine.isEmpty, let speakRange = candidate.range(of: "SPEAK:", options: .caseInsensitive) {
+            candidate = String(candidate[..<speakRange.lowerBound])
+        }
+        candidate = candidate.replacingOccurrences(of: "NATIVE:", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "**", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let pureWritten = IndicScriptNormalizer.normalize(candidate, inputLanguage: known)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pureWritten.isEmpty, matchesTargetScript(pureWritten, language: known) else {
+            return nil
+        }
+
+        let speakText = !speakLine.isEmpty
+            ? IndicScriptNormalizer.toPhoneticLatin(speakLine)
+            : IndicScriptNormalizer.toPhoneticLatin(pureWritten)
+
+        return CameraAnswerResult(
+            writtenAnswerInFirstLanguage: pureWritten,
+            speakableAnswer: speakText.isEmpty ? pureWritten : speakText,
+            language: known,
+            usedNativeGemmaVision: usedVisionTower
+        )
+    }
+
+    private static func fallbackCameraAnswer(
+        firstLanguage known: PipelineLanguage,
+        visualSummary: OfflineVisualSummary
+    ) -> CameraAnswerResult {
+        let itemsText = visualSummary.labels.prefix(3).joined(separator: ", ")
+        let ocrText = visualSummary.recognizedText
+
+        if known == .english {
+            var msg = ""
+            if !itemsText.isEmpty && !ocrText.isEmpty {
+                msg = "In front of the camera, I see \(itemsText), and visible text reading: \(ocrText)."
+            } else if !itemsText.isEmpty {
+                msg = "In front of the camera, this looks like \(itemsText)."
+            } else if !ocrText.isEmpty {
+                msg = "The text visible in front of the camera reads: \(ocrText)."
+            } else {
+                msg = "Please hold the camera steady in good light and try taking the picture again."
+            }
+            return CameraAnswerResult(
+                writtenAnswerInFirstLanguage: msg,
+                speakableAnswer: msg,
+                language: .english,
+                usedNativeGemmaVision: false
+            )
+        }
+
+        let prefixMap: [PipelineLanguage: (native: String, speak: String)] = [
+            .punjabi: ("ਕੈਮਰੇ ਦੇ ਸਾਹਮਣੇ ਦਿਖਾਈ ਦੇ ਰਿਹਾ ਹੈ:", "Camera de saahmne dikhaai de reha hai:"),
+            .hindi: ("कैमरे के सामने दिखाई दे रहा है:", "Camera ke saamne dikhai de raha hai:"),
+            .bengali: ("ক্যামেরার সামনে যা দেখা যাচ্ছে:", "Camerar shamne ja dekha jachhe:"),
+            .tamil: ("கேமரா முன் தெரிவது:", "Camera mun therivadhu:"),
+            .telugu: ("కెమెరా ముందు కనిపిస్తున్నది:", "Camera mundu kanipistunnadi:"),
+            .marathi: ("कॅमेऱ्यासमोर दिसत आहे:", "Camerayaa samor disat aahe:"),
+            .gujarati: ("કેમેરાની સામે દેખાય છે:", "Camerani saame dekhay chhe:"),
+            .kannada: ("ಕ್ಯಾಮೆರಾ ಮುಂದೆ ಕಾಣಿಸುತ್ತಿರುವುದು:", "Camera munde kanisuttiruvudu:")
+        ]
+        let emptyMap: [PipelineLanguage: (native: String, speak: String)] = [
+            .punjabi: ("ਕਿਰਪਾ ਕਰਕੇ ਚੰਗੀ ਰੋਸ਼ਨੀ ਵਿੱਚ ਦੁਬਾਰਾ ਫੋਟੋ ਖਿੱਚੋ।", "Kirpa karke changi roshni vich dobara photo khichcho."),
+            .hindi: ("कृपया अच्छी रोशनी में दोबारा फोटो खींचें।", "Kripaya achhi roshni mein dobara photo khinchein."),
+            .bengali: ("অনুগ্রহ করে ভালো আলোতে আবার ছবি তুলুন।", "Onugroho kore bhalo alote aabar chhobi tulun."),
+            .tamil: ("தயவுசெய்து நல்ல வெளிச்சத்தில் மீண்டும் படம் எடுக்கவும்.", "Dhayavuseidhu nalla velichathil meendum padam edukkavum."),
+            .telugu: ("దయచేసి మంచి వెలుతురులో మళ్లీ ఫోటో తీయండి.", "Dayachesi manchi veluturuloo malli photo teeyandi."),
+            .marathi: ("कृपया चांगल्या प्रकाशात पुन्हा फोटो काढा.", "Kripaya changlya prakashat punha photo kaadha."),
+            .gujarati: ("કૃપા કરીને સારા પ્રકાશમાં ફરીથી ફોટો લો.", "Kripa karine saara prakaashmaan farithi photo lo."),
+            .kannada: ("ದಯವಿಟ್ಟು ಉತ್ತಮ ಬೆಳಕಿನಲ್ಲಿ ಮತ್ತೆ ಫೋಟೋ ತೆಗೆಯಿರಿ.", "Dayavittu uttama belakinalli matte photo tegeyiri.")
+        ]
+
+        let details = [itemsText, ocrText].filter { !$0.isEmpty }.joined(separator: " — ")
+        if details.isEmpty {
+            let emptyPair = emptyMap[known] ?? ("Please retake the photo in bright light.", "Please retake the photo in bright light.")
+            return CameraAnswerResult(
+                writtenAnswerInFirstLanguage: emptyPair.native,
+                speakableAnswer: emptyPair.speak,
+                language: known,
+                usedNativeGemmaVision: false
+            )
+        }
+        let header = prefixMap[known] ?? ("Visible in photo:", "Visible in photo:")
+        let written = "\(header.native) \(details)"
+        let speak = "\(header.speak) \(details)"
+        return CameraAnswerResult(
+            writtenAnswerInFirstLanguage: written,
+            speakableAnswer: speak,
+            language: known,
+            usedNativeGemmaVision: false
+        )
     }
 
     private static func validatedTranslationResult(

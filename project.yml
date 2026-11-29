@@ -52,3 +52,4 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: Accelerate.framework
       - sdk: Speech.framework
+      - sdk: Vision.framework

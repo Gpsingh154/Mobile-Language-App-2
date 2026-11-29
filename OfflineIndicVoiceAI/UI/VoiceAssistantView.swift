@@ -15,6 +15,7 @@ struct VoiceAssistantView: View {
     @State private var showModelSetup = false
     @State private var showSettings = false
     @State private var showTypeInput = false
+    @State private var showCameraTypeInput = false
     @State private var showTeacherSheet = false
 
     private var isActiveSession: Bool {
@@ -24,6 +25,10 @@ struct VoiceAssistantView: View {
         case .uninitialized, .pausedForMemoryPressure, .error:
             return false
         }
+    }
+
+    private var knownFirstLanguage: PipelineLanguage {
+        assetStore.inputLanguage == .auto ? .punjabi : assetStore.inputLanguage
     }
 
     var body: some View {
@@ -41,15 +46,25 @@ struct VoiceAssistantView: View {
                     errorBanner(errorText)
                 }
 
-                VoiceStateOrb(
-                    state: viewModel.pipelineState,
-                    isUserSpeaking: viewModel.isUserSpeaking
-                )
-                .padding(.vertical, 2)
+                stageModeSwitcher
 
-                conversationFeed
+                if viewModel.isCameraModeActive {
+                    CameraStageBoxView(
+                        viewModel: viewModel,
+                        knownLanguage: knownFirstLanguage,
+                        onOpenKeyboard: { showCameraTypeInput = true }
+                    )
+                } else {
+                    VoiceStateOrb(
+                        state: viewModel.pipelineState,
+                        isUserSpeaking: viewModel.isUserSpeaking
+                    )
+                    .padding(.vertical, 2)
 
-                bottomControlDock
+                    conversationFeed
+
+                    bottomControlDock
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)
@@ -104,6 +119,47 @@ struct VoiceAssistantView: View {
                 viewModel.closeTeacherSession()
             }) {
                 TeacherSessionView(viewModel: viewModel, assetStore: assetStore)
+            }
+            .sheet(isPresented: $showCameraTypeInput) {
+                TypeInputSheet(
+                    inputLanguage: knownFirstLanguage,
+                    outputLanguage: knownFirstLanguage,
+                    interactionMode: .smartAnswer
+                ) { typedQuestion in
+                    viewModel.submitCameraQuestionText(typedQuestion)
+                }
+            }
+        }
+    }
+
+    private var stageModeSwitcher: some View {
+        HStack(spacing: 6) {
+            Button {
+                viewModel.setCameraModeActive(false)
+            } label: {
+                Label("Voice Chat", systemImage: "mic.fill")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(!viewModel.isCameraModeActive ? .white : .secondary)
+                    .background(
+                        !viewModel.isCameraModeActive ? Color.cyan.opacity(0.28) : Color.white.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 9)
+                    )
+            }
+
+            Button {
+                viewModel.setCameraModeActive(true)
+            } label: {
+                Label("Camera Ask", systemImage: "camera.fill")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(viewModel.isCameraModeActive ? .white : .secondary)
+                    .background(
+                        viewModel.isCameraModeActive ? Color.mint.opacity(0.30) : Color.white.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 9)
+                    )
             }
         }
     }
@@ -226,6 +282,9 @@ struct VoiceAssistantView: View {
             }
 
             Button {
+                if viewModel.isCameraModeActive {
+                    viewModel.setCameraModeActive(false)
+                }
                 viewModel.openTeacherSession()
                 showTeacherSheet = true
             } label: {
@@ -1293,6 +1352,268 @@ private struct TeacherSessionView: View {
                     interactionMode: .translate
                 ) { typed in
                     viewModel.sendTeacherKnownText(typed)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Camera Vision Stage View (Inside Main Screen Middle Box)
+
+private struct CameraStageBoxView: View {
+    @ObservedObject var viewModel: PipelineViewModel
+    let knownLanguage: PipelineLanguage
+    let onOpenKeyboard: () -> Void
+
+    @ObservedObject private var cameraController: CameraSessionController
+
+    init(
+        viewModel: PipelineViewModel,
+        knownLanguage: PipelineLanguage,
+        onOpenKeyboard: @escaping () -> Void
+    ) {
+        self.viewModel = viewModel
+        self.knownLanguage = knownLanguage
+        self.onOpenKeyboard = onOpenKeyboard
+        self._cameraController = ObservedObject(wrappedValue: viewModel.cameraController)
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if let err = viewModel.cameraErrorMessage ?? cameraController.cameraError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                    Spacer()
+                    if viewModel.capturedCameraImage == nil {
+                        Button("Retry") {
+                            viewModel.cameraErrorMessage = nil
+                            cameraController.startCamera()
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            if let captured = viewModel.capturedCameraImage {
+                capturedPhotoStage(captured)
+            } else {
+                liveCameraViewfinder
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.mint.opacity(0.45), lineWidth: 1.5)
+        )
+    }
+
+    private var liveCameraViewfinder: some View {
+        ZStack {
+            CameraPreviewView(session: cameraController.captureSession)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+            VStack {
+                HStack {
+                    Label("Point camera at anything", systemImage: "viewfinder")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+                    Spacer()
+                }
+                .padding(10)
+
+                Spacer()
+
+                Button {
+                    viewModel.captureCameraPhoto()
+                } label: {
+                    VStack(spacing: 4) {
+                        ZStack {
+                            Circle()
+                                .stroke(Color.white, lineWidth: 3)
+                                .frame(width: 64, height: 64)
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 52, height: 52)
+                            Image(systemName: "camera.fill")
+                                .font(.title3)
+                                .foregroundStyle(.black)
+                        }
+                        Text("Click Photo")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                    }
+                }
+                .padding(.bottom, 12)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func capturedPhotoStage(_ photo: UIImage) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack(alignment: .topTrailing) {
+                    Image(uiImage: photo)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 175)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    Button {
+                        viewModel.retakeCameraPhoto()
+                    } label: {
+                        Label("Retake", systemImage: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.70), in: Capsule())
+                    }
+                    .padding(8)
+                    .disabled(viewModel.cameraIsBusy || viewModel.cameraIsListening)
+                }
+
+                // Ask Controls (Mic, Keyboard, Instant Describe)
+                HStack(spacing: 8) {
+                    Button {
+                        viewModel.toggleCameraQuestionMic()
+                    } label: {
+                        Label(
+                            viewModel.cameraIsListening ? "Stop & Ask" : "Ask (\(knownLanguage.displayName))",
+                            systemImage: viewModel.cameraIsListening ? "stop.fill" : "mic.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(viewModel.cameraIsListening ? .red : .indigo)
+                    .disabled(viewModel.cameraIsBusy)
+
+                    Button {
+                        onOpenKeyboard()
+                    } label: {
+                        Label("Type", systemImage: "keyboard")
+                            .font(.caption.weight(.semibold))
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.cyan)
+                    .disabled(viewModel.cameraIsBusy || viewModel.cameraIsListening)
+
+                    Button {
+                        viewModel.askCameraDefaultQuestion()
+                    } label: {
+                        Label("What is this?", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.mint)
+                    .disabled(viewModel.cameraIsBusy || viewModel.cameraIsListening)
+                }
+
+                if viewModel.cameraIsListening {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 8, height: 8)
+                            Text("Listening in \(knownLanguage.displayName)... tap Stop & Ask when done")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        if !viewModel.cameraLiveTranscript.isEmpty {
+                            Text(viewModel.cameraLiveTranscript)
+                                .font(.caption)
+                                .foregroundStyle(.cyan)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if viewModel.cameraIsBusy {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.mint)
+                        Text("Processing photo in \(knownLanguage.displayName)...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 16)
+                } else if let answer = viewModel.cameraAnswer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !viewModel.cameraQuestionText.isEmpty {
+                            Text("YOU ASKED (\(knownLanguage.displayName.uppercased()))")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                            Text(viewModel.cameraQuestionText)
+                                .font(.caption)
+                                .foregroundStyle(.cyan)
+                        }
+
+                        HStack {
+                            Text("ANSWER (\(knownLanguage.displayName.uppercased()))")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.mint)
+                            Spacer()
+                            Button {
+                                if viewModel.cameraIsSpeaking {
+                                    viewModel.stopCameraAudio()
+                                } else {
+                                    viewModel.replayCameraAnswerAudio()
+                                }
+                            } label: {
+                                Label(
+                                    viewModel.cameraIsSpeaking ? "Stop Audio" : "Listen",
+                                    systemImage: viewModel.cameraIsSpeaking ? "stop.circle.fill" : "speaker.wave.2.fill"
+                                )
+                                .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(viewModel.cameraIsSpeaking ? .red : .cyan)
+                            .controlSize(.small)
+                        }
+
+                        Text(answer.writtenAnswerInFirstLanguage)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.indigo.opacity(0.24), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(Color.mint.opacity(0.30), lineWidth: 1)
+                    )
+                } else if !viewModel.cameraIsListening {
+                    Text("Photo captured! Tap Ask (\(knownLanguage.displayName)), Type, or \"What is this?\" to get the answer in writing and speech.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(8)
                 }
             }
         }
