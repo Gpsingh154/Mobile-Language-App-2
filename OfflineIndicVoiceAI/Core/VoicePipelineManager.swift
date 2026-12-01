@@ -1389,33 +1389,35 @@ public enum IndicScriptNormalizer {
             for (src, dst) in devaToGurmMulti {
                 working = working.replacingOccurrences(of: src, with: dst)
             }
+            // Map at UnicodeScalar granularity so multi-scalar grapheme clusters (consonant + matra/virama) never fail lookup!
             var out = String()
-            out.reserveCapacity(working.count)
-            for ch in working {
+            out.reserveCapacity(working.unicodeScalars.count)
+            for s in working.unicodeScalars {
+                let ch = Character(s)
                 if let mapped = devaToGurmChar[ch] {
                     out.append(mapped)
-                } else if let firstScalar = ch.unicodeScalars.first, (0x0900...0x097F).contains(firstScalar.value) {
+                } else if (0x0900...0x097F).contains(s.value) {
                     continue
                 } else {
-                    out.append(ch)
+                    out.unicodeScalars.append(s)
                 }
             }
             working = out
         }
 
         // Remove orphan Gurmukhi virama (U+0A4D) except valid pairin forms (੍ਰ, ੍ਹ, ੍ਵ) so iOS never draws broken dotted circles.
-        let chars = Array(working)
+        let scalarChars = working.unicodeScalars.map { Character($0) }
         var cleaned = String()
-        cleaned.reserveCapacity(chars.count)
-        for i in chars.indices {
-            if chars[i] == "੍" {
-                let next = (i + 1 < chars.count) ? chars[i + 1] : nil
+        cleaned.reserveCapacity(scalarChars.count)
+        for i in scalarChars.indices {
+            if scalarChars[i] == "੍" {
+                let next = (i + 1 < scalarChars.count) ? scalarChars[i + 1] : nil
                 if next == "ਰ" || next == "ਹ" || next == "ਵ" {
-                    cleaned.append(chars[i])
+                    cleaned.append(scalarChars[i])
                 }
                 continue
             }
-            cleaned.append(chars[i])
+            cleaned.append(scalarChars[i])
         }
 
         let polish: [(String, String)] = [
@@ -1439,9 +1441,10 @@ public enum IndicScriptNormalizer {
             working = working.replacingOccurrences(of: src, with: dst)
         }
         var out = String()
-        out.reserveCapacity(working.count)
-        for ch in working {
-            out.append(gurmToDevaChar[ch] ?? String(ch))
+        out.reserveCapacity(working.unicodeScalars.count)
+        for s in working.unicodeScalars {
+            let ch = Character(s)
+            out.append(gurmToDevaChar[ch] ?? String(s))
         }
         return out
     }
@@ -1476,7 +1479,7 @@ public enum IndicScriptNormalizer {
             "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo",
             "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "्": ""
         ]
-        let scalars = Array(deva)
+        let scalars = deva.unicodeScalars.map { Character($0) }
         var out = ""
         var i = 0
         while i < scalars.count {
@@ -1487,7 +1490,7 @@ public enum IndicScriptNormalizer {
                     out.append(m)
                     i += 2
                 } else {
-                    if i + 1 < scalars.count && scalars[i + 1] != " " {
+                    if i + 1 < scalars.count && consonants[scalars[i + 1]] != nil {
                         out.append("a")
                     }
                     i += 1
@@ -1507,6 +1510,11 @@ public enum IndicScriptNormalizer {
                 out.append(ch)
                 i += 1
             }
+        }
+        if out.unicodeScalars.contains(where: { (0x0900...0x0D7F).contains($0.value) }),
+           let latinFallback = out.applyingTransform(.toLatin, reverse: false)?
+            .applyingTransform(.stripDiacritics, reverse: false) {
+            return latinFallback
         }
         return out
     }
