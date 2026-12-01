@@ -99,6 +99,7 @@ final class OfflineIndicVoiceAITests: XCTestCase {
 
     // MARK: - 3. Teacher Mode Curriculum, Guidance & Phonetic Scorer
 
+    @MainActor
     func testInstantTeacherCurriculumCoversAllTopicsAndLanguagePairs() {
         let outputLangs = PipelineLanguage.outputCases
         for topic in TeacherTopic.allCases {
