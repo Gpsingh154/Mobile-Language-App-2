@@ -75,6 +75,7 @@ public final class PipelineViewModel: ObservableObject {
     @Published public var cameraErrorMessage: String?
 
     private var cameraQuestionTask: Task<Void, Never>?
+    private var cameraAnalyzeTask: Task<Void, Never>?
     private var cameraSpeechTask: Task<Void, Never>?
 
     public let assetStore: ModelAssetStore
@@ -500,6 +501,8 @@ public final class PipelineViewModel: ObservableObject {
     public func exitCameraMode() {
         cameraQuestionTask?.cancel()
         cameraQuestionTask = nil
+        cameraAnalyzeTask?.cancel()
+        cameraAnalyzeTask = nil
         cameraSpeechTask?.cancel()
         cameraSpeechTask = nil
         cameraIsListening = false
@@ -541,6 +544,9 @@ public final class PipelineViewModel: ObservableObject {
         stopCameraAudio()
         cameraQuestionTask?.cancel()
         cameraQuestionTask = nil
+        cameraAnalyzeTask?.cancel()
+        cameraAnalyzeTask = nil
+        cameraIsBusy = false
         cameraIsListening = false
         cameraLiveTranscript = ""
         capturedCameraImage = nil
@@ -631,17 +637,19 @@ public final class PipelineViewModel: ObservableObject {
     private func runCameraVisionQuery(image: UIImage, question: String) {
         guard let manager else { return }
         stopCameraAudio()
+        cameraAnalyzeTask?.cancel()
         cameraIsBusy = true
         cameraErrorMessage = nil
         cameraQuestionText = question
         let firstLang = (assetStore.inputLanguage == .auto) ? PipelineLanguage.punjabi : assetStore.inputLanguage
 
-        Task {
+        cameraAnalyzeTask = Task {
             let result = await manager.analyzeCameraImage(
                 image: image,
                 question: question,
                 firstLanguage: firstLang
             )
+            guard !Task.isCancelled else { return }
             self.cameraAnswer = result
             self.cameraIsBusy = false
             self.replayCameraAnswerAudio()

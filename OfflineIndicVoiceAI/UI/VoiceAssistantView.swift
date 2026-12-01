@@ -317,7 +317,7 @@ struct VoiceAssistantView: View {
                         .stroke(Color.amberColor.opacity(0.35), lineWidth: 1)
                 )
             }
-            .disabled(isActiveSession)
+            .disabled(isActiveSession || viewModel.cameraIsBusy || viewModel.cameraIsListening)
         }
     }
 

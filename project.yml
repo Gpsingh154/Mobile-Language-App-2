@@ -53,3 +53,29 @@ targets:
       - sdk: Accelerate.framework
       - sdk: Speech.framework
       - sdk: Vision.framework
+
+  OfflineIndicVoiceAITests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OfflineIndicVoiceAITests
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.offlineindic.voiceai.tests
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+    dependencies:
+      - target: OfflineIndicVoiceAI
+
+schemes:
+  OfflineIndicVoiceAI:
+    build:
+      targets:
+        OfflineIndicVoiceAI: all
+        OfflineIndicVoiceAITests: [test]
+    test:
+      targets:
+        - OfflineIndicVoiceAITests

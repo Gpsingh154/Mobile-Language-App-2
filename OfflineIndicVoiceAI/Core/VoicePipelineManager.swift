@@ -2833,6 +2833,7 @@ public final class VoicePipelineManager: ObservableObject {
             startMemoryTelemetryLoop()
             transition(to: .listening)
         } catch {
+            audioIO.stop()
             logger.error("Failed to start voice pipeline: \(error.localizedDescription)")
             transition(to: .error(error.localizedDescription))
         }
