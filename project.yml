@@ -64,6 +64,8 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: com.offlineindic.voiceai.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/VaaniLocal.app/VaaniLocal"
+        BUNDLE_LOADER: "$(TEST_HOST)"
         SWIFT_VERSION: "5.0"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
